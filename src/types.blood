@@ -1,0 +1,335 @@
+namespace craft_ai_integrations
+
+@derive(Copy, std.Eq, std.Json)
+pub enum Locality {
+    Cloud,
+    Local,
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum AuthKind {
+    None,
+    ApiKey,
+    Subscription,
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum BillingKind {
+    Free,
+    Metered,
+    Included,
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum ProviderKind {
+    OpenPaths,
+    ManifoldGen,
+    Netwrck,
+}
+
+pub fn ProviderKind.id(p: ProviderKind) -> str {
+    match p {
+        .OpenPaths => "openpaths",
+        .ManifoldGen => "manifoldgen",
+        .Netwrck => "netwrck",
+    }
+}
+
+pub fn ProviderKind.default_endpoint(p: ProviderKind) -> str {
+    match p {
+        .OpenPaths => "https://openpaths.io",
+        .ManifoldGen => "https://manifoldgen.com",
+        .Netwrck => "https://netwrck.com",
+    }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum Capability {
+    ImageGenerate,
+    ImageEdit,
+    ImageInpaint,
+    ImageOutpaint,
+    ImageMatte,
+    ImageUpscale,
+    ImageVectorize,
+    VideoGenerate,
+    VideoSegment,
+    VideoUpscale,
+    AudioGenerate,
+    AudioTranscribe,
+    MeshGenerate,
+}
+
+pub fn Capability.as_str(c: Capability) -> str {
+    match c {
+        .ImageGenerate => "image.generate",
+        .ImageEdit => "image.edit",
+        .ImageInpaint => "image.inpaint",
+        .ImageOutpaint => "image.outpaint",
+        .ImageMatte => "image.matte",
+        .ImageUpscale => "image.upscale",
+        .ImageVectorize => "image.vectorize",
+        .VideoGenerate => "video.generate",
+        .VideoSegment => "video.segment",
+        .VideoUpscale => "video.upscale",
+        .AudioGenerate => "audio.generate",
+        .AudioTranscribe => "audio.transcribe",
+        .MeshGenerate => "mesh.generate",
+    }
+}
+
+pub fn Capability.parse(s: str) -> Option<Capability> {
+    if s == "image.generate" { return .Some(.ImageGenerate) }
+    if s == "image.edit" { return .Some(.ImageEdit) }
+    if s == "image.inpaint" { return .Some(.ImageInpaint) }
+    if s == "image.outpaint" { return .Some(.ImageOutpaint) }
+    if s == "image.matte" { return .Some(.ImageMatte) }
+    if s == "image.upscale" { return .Some(.ImageUpscale) }
+    if s == "image.vectorize" { return .Some(.ImageVectorize) }
+    if s == "video.generate" { return .Some(.VideoGenerate) }
+    if s == "video.segment" { return .Some(.VideoSegment) }
+    if s == "video.upscale" { return .Some(.VideoUpscale) }
+    if s == "audio.generate" { return .Some(.AudioGenerate) }
+    if s == "audio.transcribe" { return .Some(.AudioTranscribe) }
+    if s == "mesh.generate" { return .Some(.MeshGenerate) }
+    .None
+}
+
+@derive(std.Eq, std.Json)
+pub struct Connection {
+    pub id: str,
+    pub label: str,
+    pub provider: ProviderKind,
+    pub endpoint: str,
+    pub locality: Locality,
+    pub auth: AuthKind,
+    pub billing: BillingKind,
+    pub enabled: bool,
+    pub key_header: str,
+    pub project_id: Option<str>,
+}
+
+pub fn Connection.openpaths(id: str) -> Connection {
+    Connection {
+        id: id.clone(),
+        label: "OpenPaths",
+        provider: .OpenPaths,
+        endpoint: "https://openpaths.io",
+        locality: .Cloud,
+        auth: .ApiKey,
+        billing: .Metered,
+        enabled: true,
+        key_header: "Authorization",
+        project_id: .None,
+    }
+}
+
+pub fn Connection.manifoldgen(id: str) -> Connection {
+    Connection {
+        id: id.clone(),
+        label: "ManifoldGen",
+        provider: .ManifoldGen,
+        endpoint: "https://manifoldgen.com",
+        locality: .Cloud,
+        auth: .ApiKey,
+        billing: .Metered,
+        enabled: true,
+        key_header: "Authorization",
+        project_id: .None,
+    }
+}
+
+pub fn Connection.netwrck(id: str, move project_id: Option<str>) -> Connection {
+    Connection {
+        id: id.clone(),
+        label: "Netwrck",
+        provider: .Netwrck,
+        endpoint: "https://netwrck.com",
+        locality: .Cloud,
+        auth: .ApiKey,
+        billing: .Metered,
+        enabled: true,
+        key_header: "Authorization",
+        project_id: move project_id,
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct MediaRequest {
+    pub capability: Capability,
+    pub model: str,
+    pub prompt: str,
+    pub negative_prompt: Option<str>,
+    pub width: u32,
+    pub height: u32,
+    pub duration_seconds: u32,
+    pub aspect_ratio: Option<str>,
+    pub source_image_url: Option<str>,
+    pub end_image_url: Option<str>,
+    pub mask_url: Option<str>,
+    pub audio_url: Option<str>,
+    pub seed: Option<u64>,
+    pub count: u32,
+    pub async_mode: bool,
+}
+
+pub fn MediaRequest.image(prompt: str, width: u32, height: u32) -> MediaRequest {
+    MediaRequest {
+        capability: .ImageGenerate,
+        model: "",
+        prompt: prompt.clone(),
+        negative_prompt: .None,
+        width,
+        height,
+        duration_seconds: 0,
+        aspect_ratio: .None,
+        source_image_url: .None,
+        end_image_url: .None,
+        mask_url: .None,
+        audio_url: .None,
+        seed: .None,
+        count: 1,
+        async_mode: false,
+    }
+}
+
+pub fn MediaRequest.video(prompt: str, duration_seconds: u32, aspect_ratio: str) -> MediaRequest {
+    MediaRequest {
+        capability: .VideoGenerate,
+        model: "",
+        prompt: prompt.clone(),
+        negative_prompt: .None,
+        width: 1280,
+        height: 720,
+        duration_seconds,
+        aspect_ratio: .Some(aspect_ratio.clone()),
+        source_image_url: .None,
+        end_image_url: .None,
+        mask_url: .None,
+        audio_url: .None,
+        seed: .None,
+        count: 1,
+        async_mode: true,
+    }
+}
+
+pub fn MediaRequest.audio(prompt: str, duration_seconds: u32) -> MediaRequest {
+    MediaRequest {
+        capability: .AudioGenerate,
+        model: "",
+        prompt: prompt.clone(),
+        negative_prompt: .None,
+        width: 0,
+        height: 0,
+        duration_seconds,
+        aspect_ratio: .None,
+        source_image_url: .None,
+        end_image_url: .None,
+        mask_url: .None,
+        audio_url: .None,
+        seed: .None,
+        count: 1,
+        async_mode: true,
+    }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum ErrorKind {
+    InvalidRequest,
+    Unauthorized,
+    PaymentRequired,
+    RateLimited,
+    NotFound,
+    UnsupportedCapability,
+    ConsentRequired,
+    Transport,
+    ProviderFailure,
+}
+
+@derive(std.Eq, std.Json)
+pub struct AiError {
+    pub kind: ErrorKind,
+    pub message: str,
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum JobPhase {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+@derive(std.Eq, std.Json)
+pub struct MediaOutput {
+    pub url: str,
+    pub mime: str,
+    pub width: u32,
+    pub height: u32,
+    pub duration_seconds: u32,
+}
+
+@derive(std.Eq, std.Json)
+pub struct JobSnapshot {
+    pub job_id: str,
+    pub provider: ProviderKind,
+    pub status_url: str,
+    pub phase: JobPhase,
+    pub percent: u8,
+    pub outputs: Vec<MediaOutput>,
+    pub error: Option<AiError>,
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub struct CostEstimate {
+    pub estimated_credits_micros: u64,
+    pub metered: bool,
+}
+
+@derive(std.Eq, std.Json)
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: str,
+}
+
+// Host apps wire Blood's `http` package to this service; tests supply a deterministic mock.
+pub service AiHttp {
+    fn post_json(url: str, auth_header: str, auth_value: str, body: str) -> HttpResponse fails { AiError }
+    fn get_json(url: str, auth_header: str, auth_value: str) -> HttpResponse fails { AiError }
+}
+
+pub struct ConsentLedger {
+    priv approved_connections: Vec<str>,
+}
+
+pub fn ConsentLedger.new() -> ConsentLedger {
+    ConsentLedger { approved_connections: Vec.new<str>() }
+}
+
+pub fn ConsentLedger.approve(mut l: ConsentLedger, connection_id: str) {
+    if !l.is_approved(connection_id) {
+        l.approved_connections.push(connection_id.clone())
+    }
+}
+
+pub fn ConsentLedger.revoke(mut l: ConsentLedger, connection_id: str) {
+    let next = Vec.new<str>()
+    let i: u64 = 0
+    while i < l.approved_connections.len() {
+        if l.approved_connections[i] != connection_id {
+            next.push(l.approved_connections[i].clone())
+        }
+        i += 1
+    }
+    l.approved_connections = move next
+}
+
+pub fn ConsentLedger.is_approved(l: ConsentLedger, connection_id: str) -> bool {
+    let i: u64 = 0
+    while i < l.approved_connections.len() {
+        if l.approved_connections[i] == connection_id { return true }
+        i += 1
+    }
+    false
+}

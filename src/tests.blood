@@ -1,0 +1,138 @@
+namespace craft_ai_integrations
+
+priv struct MockHttpState {
+    last_url: str,
+    last_auth_hdr: str,
+    last_auth_val: str,
+    last_body: str,
+    post_status: u16,
+    post_resp: str,
+    get_status: u16,
+    get_resp: str,
+}
+
+priv fn mock_state(post_status: u16, post_resp: str, get_status: u16, get_resp: str) -> std.sync.Mutex<MockHttpState> {
+    std.sync.Mutex.new(MockHttpState {
+        last_url: "",
+        last_auth_hdr: "",
+        last_auth_val: "",
+        last_body: "",
+        post_status,
+        post_resp: post_resp.clone(),
+        get_status,
+        get_resp: get_resp.clone(),
+    })
+}
+
+priv layer MockAiHttp(st: std.sync.Mutex<MockHttpState>): AiHttp {
+    fn post_json(url: str, auth_header: str, auth_value: str, body: str) -> HttpResponse fails { AiError } {
+        st.with { mut s =>
+            s.last_url = url.clone()
+            s.last_auth_hdr = auth_header.clone()
+            s.last_auth_val = auth_value.clone()
+            s.last_body = body.clone()
+            HttpResponse { status: s.post_status, body: s.post_resp.clone() }
+        }
+    }
+    fn get_json(url: str, auth_header: str, auth_value: str) -> HttpResponse fails { AiError } {
+        st.with { mut s =>
+            s.last_url = url.clone()
+            s.last_auth_hdr = auth_header.clone()
+            s.last_auth_val = auth_value.clone()
+            HttpResponse { status: s.get_status, body: s.get_resp.clone() }
+        }
+    }
+}
+
+priv fn run_submit(
+    st: std.sync.Mutex<MockHttpState>,
+    conn: Connection,
+    ledger: ConsentLedger,
+    key: str,
+    req: MediaRequest,
+) -> JobSnapshot fails { AiError } {
+    provide { MockAiHttp(st) } { submit_with_consent(conn, ledger, key, req)? }
+}
+
+priv fn run_poll(
+    st: std.sync.Mutex<MockHttpState>,
+    conn: Connection,
+    key: str,
+    job_id: str,
+    status_url: str,
+) -> JobSnapshot fails { AiError } {
+    provide { MockAiHttp(st) } { poll_job(conn, key, job_id, status_url)? }
+}
+
+test "consent gate blocks unapproved cloud connection" {
+    let st = mock_state(200, "{}", 200, "{}")
+    let conn = Connection.openpaths("op-main")
+    let ledger = ConsentLedger.new()
+    let req = MediaRequest.image("a red fox", 1024, 1024)
+    let got_consent_err = false
+    let _ = run_submit(st, conn, ledger, "sk-test", req) catch { e => {
+        if e.kind == .ConsentRequired { got_consent_err = true }
+        JobSnapshot { job_id: "", provider: .OpenPaths, status_url: "", phase: .Failed, percent: 0, outputs: Vec.new<MediaOutput>(), error: .None }
+    } }
+    let _ = std.sync.Mutex.into_inner(move st)
+    assert got_consent_err
+}
+
+test "openpaths image generation and async video polling" {
+    let st = mock_state(
+        200,
+        "{\"created\":123,\"data\":[{\"url\":\"https://cdn.openpaths.io/fox.png\"}]}",
+        200,
+        "{\"id\":\"vid-1\",\"status\":\"completed\",\"video_url\":\"https://cdn.openpaths.io/fox.mp4\"}",
+    )
+    let conn = Connection.openpaths("op-main")
+    let ledger = ConsentLedger.new()
+    ledger.approve("op-main")
+    let snap = run_submit(st, conn, ledger, "sk-op-123", MediaRequest.image("red fox", 1024, 1024)) catch { _ => { assert false; let _ = std.sync.Mutex.into_inner(move st); return } }
+    assert snap.phase == .Succeeded && snap.outputs.len() == 1
+    assert snap.outputs[0].url == "https://cdn.openpaths.io/fox.png"
+
+    let poll_snap = run_poll(st, conn, "sk-op-123", "vid-1", "") catch { _ => { assert false; let _ = std.sync.Mutex.into_inner(move st); return } }
+    assert poll_snap.phase == .Succeeded && poll_snap.outputs[0].url == "https://cdn.openpaths.io/fox.mp4"
+    let s = std.sync.Mutex.into_inner(move st)
+    assert s.last_url == "https://openpaths.io/v1/videos/generations/vid-1"
+    assert s.last_auth_hdr == "Authorization" && s.last_auth_val == "Bearer sk-op-123"
+}
+
+test "manifoldgen async video submit and poll" {
+    let st = mock_state(
+        202,
+        "{\"service\":\"video\",\"result\":{\"job_id\":\"mg-42\",\"status\":\"queued\",\"status_url\":\"/api/video-jobs/mg-42\"}}",
+        200,
+        "{\"job\":{\"status\":\"completed\",\"video_url\":\"https://manifoldgen.com/out/42.mp4\"}}",
+    )
+    let conn = Connection.manifoldgen("mg-main")
+    let ledger = ConsentLedger.new()
+    ledger.approve("mg-main")
+    let snap = run_submit(st, conn, ledger, "sk-mg-abc", MediaRequest.video("neon rain", 5, "16:9")) catch { _ => { assert false; let _ = std.sync.Mutex.into_inner(move st); return } }
+    assert snap.phase == .Queued && snap.job_id == "mg-42"
+    assert snap.status_url == "https://manifoldgen.com/api/video-jobs/mg-42"
+
+    let done = run_poll(st, conn, "sk-mg-abc", snap.job_id, snap.status_url) catch { _ => { assert false; let _ = std.sync.Mutex.into_inner(move st); return } }
+    assert done.phase == .Succeeded && done.outputs.len() == 1
+    assert done.outputs[0].url == "https://manifoldgen.com/out/42.mp4"
+    let _ = std.sync.Mutex.into_inner(move st)
+}
+
+test "netwrck standalone ra1 image and music generator polling" {
+    let st = mock_state(
+        200,
+        "{\"image_url\":\"https://netwrck.com/media/art.png\"}",
+        200,
+        "{\"status\":\"completed\",\"audio_url\":\"https://netwrck.com/media/track.mp3\"}",
+    )
+    let conn = Connection.netwrck("nw-main", .None)
+    let ledger = ConsentLedger.new()
+    ledger.approve("nw-main")
+    let snap = run_submit(st, conn, ledger, "nw-key", MediaRequest.image("painted sky", 1024, 1024)) catch { _ => { assert false; let _ = std.sync.Mutex.into_inner(move st); return } }
+    assert snap.phase == .Succeeded && snap.outputs[0].url == "https://netwrck.com/media/art.png"
+
+    let done = run_poll(st, conn, "nw-key", "m-9", "https://netwrck.com/api/music-generator/status/m-9") catch { _ => { assert false; let _ = std.sync.Mutex.into_inner(move st); return } }
+    assert done.phase == .Succeeded && done.outputs[0].url == "https://netwrck.com/media/track.mp3"
+    let _ = std.sync.Mutex.into_inner(move st)
+}

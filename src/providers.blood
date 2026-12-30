@@ -1,0 +1,489 @@
+namespace craft_ai_integrations
+
+priv fn json_escape(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push("\\\"")
+        } else if b == 92 {
+            out.push("\\\\")
+        } else if b == 10 {
+            out.push("\\n")
+        } else if b == 13 {
+            out.push("\\r")
+        } else if b == 9 {
+            out.push("\\t")
+        } else {
+            out.push(s[i..i + 1])
+        }
+        i += 1
+    }
+    move out
+}
+
+priv fn extract_json_str(body: str, key: str) -> Option<str> {
+    let needle = "\"$key\":"
+    let start = body.find(needle) catch { _ => { return .None } }
+    let i = start + needle.len()
+    while i < body.len() && (body.byte(i) == 32 || body.byte(i) == 9 || body.byte(i) == 10) {
+        i += 1
+    }
+    if i >= body.len() || body.byte(i) != 34 { return .None }
+    i += 1
+    let out = ""
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == 92 && i + 1 < body.len() {
+            let nxt = body.byte(i + 1)
+            if nxt == 34 { out.push("\"") }
+            else if nxt == 92 { out.push("\\") }
+            else if nxt == 110 { out.push("\n") }
+            else { out.push(body[i + 1..i + 2]) }
+            i += 2
+            continue
+        }
+        if b == 34 { return .Some(move out) }
+        out.push(body[i..i + 1])
+        i += 1
+    }
+    .None
+}
+
+priv fn auth_pair(conn: Connection, api_key: str) -> (str, str) {
+    if conn.key_header == "X-API-Key" {
+        ("X-API-Key", api_key.clone())
+    } else {
+        ("Authorization", "Bearer $api_key")
+    }
+}
+
+priv fn check_http_status(resp: HttpResponse) fails { AiError } {
+    if resp.status == 401 || resp.status == 403 {
+        fail AiError { kind: .Unauthorized, message: "provider rejected credentials (${resp.status})" }
+    }
+    if resp.status == 402 {
+        fail AiError { kind: .PaymentRequired, message: "insufficient provider credits (402)" }
+    }
+    if resp.status == 429 {
+        fail AiError { kind: .RateLimited, message: "provider rate limit exceeded (429)" }
+    }
+    if resp.status == 404 {
+        fail AiError { kind: .NotFound, message: "provider resource or job not found (404)" }
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail AiError { kind: .ProviderFailure, message: "provider returned HTTP ${resp.status}" }
+    }
+}
+
+pub fn openpaths_submit(conn: Connection, api_key: str, req: MediaRequest) -> JobSnapshot needs { AiHttp } fails { AiError } {
+    let (hdr, val) = auth_pair(conn, api_key)
+    let prompt = json_escape(req.prompt)
+    let model = if req.model.is_empty() {
+        match req.capability {
+            .VideoGenerate | .VideoSegment | .VideoUpscale => "openpaths-video-default",
+            _ => "openpaths-image-default",
+        }
+    } else {
+        json_escape(req.model)
+    }
+    match req.capability {
+        .ImageGenerate | .ImageEdit | .ImageInpaint | .ImageOutpaint | .ImageUpscale => {
+            let url = "${conn.endpoint}/v1/images/generations"
+            let size = "${req.width}x${req.height}"
+            let body = "{\"model\":\"$model\",\"prompt\":\"$prompt\",\"n\":${req.count},\"size\":\"$size\""
+            if req.source_image_url is .Some(src) {
+                body.push(",\"image_url\":\"${json_escape(src)}\"")
+            }
+            if req.seed is .Some(sd) {
+                body.push(",\"seed\":$sd")
+            }
+            body.push("}")
+            let resp = AiHttp.post_json(url, hdr, val, body)?
+            check_http_status(resp)?
+            let outputs = Vec.new<MediaOutput>()
+            if extract_json_str(resp.body, "url") is .Some(out_url) {
+                outputs.push(MediaOutput {
+                    url: move out_url,
+                    mime: "image/png",
+                    width: req.width,
+                    height: req.height,
+                    duration_seconds: 0,
+                })
+            }
+            JobSnapshot {
+                job_id: "openpaths-sync-img",
+                provider: .OpenPaths,
+                status_url: "",
+                phase: .Succeeded,
+                percent: 100,
+                outputs: move outputs,
+                error: .None,
+            }
+        }
+        .VideoGenerate | .VideoSegment | .VideoUpscale => {
+            let url = "${conn.endpoint}/v1/videos/generations?async=true"
+            let body = "{\"model\":\"$model\",\"prompt\":\"$prompt\",\"async\":true,\"duration\":${req.duration_seconds}"
+            if req.aspect_ratio is .Some(ar) {
+                body.push(",\"aspect_ratio\":\"${json_escape(ar)}\"")
+            }
+            if req.source_image_url is .Some(src) {
+                body.push(",\"start_image_url\":\"${json_escape(src)}\"")
+            }
+            if req.end_image_url is .Some(end_url) {
+                body.push(",\"end_image_url\":\"${json_escape(end_url)}\"")
+            }
+            body.push("}")
+            let resp = AiHttp.post_json(url, hdr, val, body)?
+            check_http_status(resp)?
+            if resp.status == 202 {
+                let jid = extract_json_str(resp.body, "id") ?? "openpaths-job"
+                let status_url = "${conn.endpoint}/v1/videos/generations/$jid"
+                return JobSnapshot {
+                    job_id: move jid,
+                    provider: .OpenPaths,
+                    status_url: move status_url,
+                    phase: .Queued,
+                    percent: 0,
+                    outputs: Vec.new<MediaOutput>(),
+                    error: .None,
+                }
+            }
+            let outputs = Vec.new<MediaOutput>()
+            if extract_json_str(resp.body, "video_url") is .Some(vurl) {
+                outputs.push(MediaOutput {
+                    url: move vurl,
+                    mime: "video/mp4",
+                    width: req.width,
+                    height: req.height,
+                    duration_seconds: req.duration_seconds,
+                })
+            }
+            JobSnapshot {
+                job_id: "openpaths-sync-vid",
+                provider: .OpenPaths,
+                status_url: "",
+                phase: .Succeeded,
+                percent: 100,
+                outputs: move outputs,
+                error: .None,
+            }
+        }
+        _ => {
+            fail AiError { kind: .UnsupportedCapability, message: "OpenPaths does not support ${req.capability.as_str()}" }
+        }
+    }
+}
+
+pub fn openpaths_poll(conn: Connection, api_key: str, job_id: str) -> JobSnapshot needs { AiHttp } fails { AiError } {
+    let (hdr, val) = auth_pair(conn, api_key)
+    let status_url = "${conn.endpoint}/v1/videos/generations/$job_id"
+    let resp = AiHttp.get_json(status_url, hdr, val)?
+    check_http_status(resp)?
+    let st = extract_json_str(resp.body, "status") ?? "queued"
+    if st == "completed" || st == "succeeded" {
+        let outputs = Vec.new<MediaOutput>()
+        if extract_json_str(resp.body, "video_url") is .Some(vurl) {
+            outputs.push(MediaOutput { url: move vurl, mime: "video/mp4", width: 0, height: 0, duration_seconds: 0 })
+        }
+        return JobSnapshot {
+            job_id: job_id.clone(),
+            provider: .OpenPaths,
+            status_url: move status_url,
+            phase: .Succeeded,
+            percent: 100,
+            outputs: move outputs,
+            error: .None,
+        }
+    }
+    if st == "failed" {
+        let msg = extract_json_str(resp.body, "message") ?? "OpenPaths video job failed"
+        return JobSnapshot {
+            job_id: job_id.clone(),
+            provider: .OpenPaths,
+            status_url: move status_url,
+            phase: .Failed,
+            percent: 100,
+            outputs: Vec.new<MediaOutput>(),
+            error: .Some(AiError { kind: .ProviderFailure, message: move msg }),
+        }
+    }
+    JobSnapshot {
+        job_id: job_id.clone(),
+        provider: .OpenPaths,
+        status_url: move status_url,
+        phase: if st == "running" || st == "processing" { .Running } else { .Queued },
+        percent: if st == "running" || st == "processing" { 50 } else { 0 },
+        outputs: Vec.new<MediaOutput>(),
+        error: .None,
+    }
+}
+
+pub fn manifoldgen_submit(conn: Connection, api_key: str, req: MediaRequest) -> JobSnapshot needs { AiHttp } fails { AiError } {
+    let (hdr, val) = auth_pair(conn, api_key)
+    let url = "${conn.endpoint}/api/service"
+    let prompt = json_escape(req.prompt)
+    let service_name = match req.capability {
+        .ImageGenerate => if req.model.is_empty() { "image" } else { json_escape(req.model) },
+        .ImageEdit | .ImageOutpaint | .ImageUpscale => "smart-resize",
+        .VideoGenerate | .VideoSegment => if req.model.is_empty() { "video" } else { json_escape(req.model) },
+        .AudioGenerate => if req.model.is_empty() { "music" } else { json_escape(req.model) },
+        _ => {
+            fail AiError { kind: .UnsupportedCapability, message: "ManifoldGen does not support ${req.capability.as_str()}" }
+        }
+    }
+    let body = "{\"service\":\"$service_name\",\"prompt\":\"$prompt\""
+    if req.width > 0 && req.height > 0 {
+        body.push(",\"width\":${req.width},\"height\":${req.height}")
+    }
+    if req.duration_seconds > 0 {
+        body.push(",\"duration\":${req.duration_seconds}")
+    }
+    if req.aspect_ratio is .Some(ar) {
+        body.push(",\"aspect_ratio\":\"${json_escape(ar)}\"")
+    }
+    if req.source_image_url is .Some(src) {
+        body.push(",\"image_url\":\"${json_escape(src)}\"")
+    }
+    if req.audio_url is .Some(aud) {
+        body.push(",\"audio_url\":\"${json_escape(aud)}\"")
+    }
+    body.push("}")
+    let resp = AiHttp.post_json(url, hdr, val, body)?
+    check_http_status(resp)?
+    if resp.status == 202 {
+        let jid = extract_json_str(resp.body, "job_id") ?? "mg-job"
+        let rel = extract_json_str(resp.body, "status_url") ?? "/api/video-jobs/$jid"
+        let status_url = if rel.starts_with("http") { move rel } else { "${conn.endpoint}$rel" }
+        return JobSnapshot {
+            job_id: move jid,
+            provider: .ManifoldGen,
+            status_url: move status_url,
+            phase: .Queued,
+            percent: 0,
+            outputs: Vec.new<MediaOutput>(),
+            error: .None,
+        }
+    }
+    let outputs = Vec.new<MediaOutput>()
+    if extract_json_str(resp.body, "saved_image_url") is .Some(img_url) {
+        outputs.push(MediaOutput {
+            url: move img_url,
+            mime: "image/png",
+            width: req.width,
+            height: req.height,
+            duration_seconds: 0,
+        })
+    }
+    JobSnapshot {
+        job_id: "mg-sync",
+        provider: .ManifoldGen,
+        status_url: "",
+        phase: .Succeeded,
+        percent: 100,
+        outputs: move outputs,
+        error: .None,
+    }
+}
+
+pub fn manifoldgen_poll(conn: Connection, api_key: str, job_id: str, status_url: str) -> JobSnapshot needs { AiHttp } fails { AiError } {
+    let (hdr, val) = auth_pair(conn, api_key)
+    let url = if status_url.is_empty() { "${conn.endpoint}/api/video-jobs/$job_id" } else { status_url.clone() }
+    let resp = AiHttp.get_json(url, hdr, val)?
+    check_http_status(resp)?
+    let st = extract_json_str(resp.body, "status") ?? "queued"
+    if resp.status == 200 || st == "completed" {
+        let outputs = Vec.new<MediaOutput>()
+        if extract_json_str(resp.body, "video_url") is .Some(vurl) {
+            outputs.push(MediaOutput { url: move vurl, mime: "video/mp4", width: 0, height: 0, duration_seconds: 0 })
+        } else if extract_json_str(resp.body, "audio_url") is .Some(aurl) {
+            outputs.push(MediaOutput { url: move aurl, mime: "audio/mpeg", width: 0, height: 0, duration_seconds: 0 })
+        }
+        return JobSnapshot {
+            job_id: job_id.clone(),
+            provider: .ManifoldGen,
+            status_url: move url,
+            phase: .Succeeded,
+            percent: 100,
+            outputs: move outputs,
+            error: .None,
+        }
+    }
+    JobSnapshot {
+        job_id: job_id.clone(),
+        provider: .ManifoldGen,
+        status_url: move url,
+        phase: if st == "processing" || st == "running" { .Running } else { .Queued },
+        percent: if st == "processing" || st == "running" { 50 } else { 0 },
+        outputs: Vec.new<MediaOutput>(),
+        error: .None,
+    }
+}
+
+pub fn netwrck_submit(conn: Connection, api_key: str, req: MediaRequest) -> JobSnapshot needs { AiHttp } fails { AiError } {
+    let (hdr, val) = auth_pair(conn, api_key)
+    let prompt = json_escape(req.prompt)
+    if conn.project_id is .Some(project) {
+        let kind = match req.capability {
+            .ImageGenerate => "image-generate",
+            .ImageMatte => "background-remove",
+            .VideoGenerate => "video-generate",
+            .VideoSegment => "transparent-video-generate",
+            .AudioGenerate => "music-generate",
+            _ => {
+                fail AiError { kind: .UnsupportedCapability, message: "Netwrck VN does not support ${req.capability.as_str()}" }
+            }
+        }
+        let url = "${conn.endpoint}/api/visualnovel/tools/$kind"
+        let body = "{\"project\":\"${json_escape(project)}\",\"prompt\":\"$prompt\"}"
+        let resp = AiHttp.post_json(url, hdr, val, body)?
+        check_http_status(resp)?
+        let jid = extract_json_str(resp.body, "job_id") ?? "netwrck-vn-job"
+        let rel = extract_json_str(resp.body, "status_url") ?? ""
+        let status_url = if rel.is_empty() || rel.starts_with("http") { move rel } else { "${conn.endpoint}$rel" }
+        let st = extract_json_str(resp.body, "status") ?? "queued"
+        let outputs = Vec.new<MediaOutput>()
+        if extract_json_str(resp.body, "output_path") is .Some(out_path) {
+            outputs.push(MediaOutput { url: move out_path, mime: "application/octet-stream", width: req.width, height: req.height, duration_seconds: req.duration_seconds })
+        }
+        return JobSnapshot {
+            job_id: move jid,
+            provider: .Netwrck,
+            status_url: move status_url,
+            phase: if st == "completed" { .Succeeded } else { .Queued },
+            percent: if st == "completed" { 100 } else { 0 },
+            outputs: move outputs,
+            error: .None,
+        }
+    }
+    // Standalone non-VN Craft App endpoints
+    match req.capability {
+        .ImageGenerate => {
+            let url = "${conn.endpoint}/api/ra1"
+            let body = "{\"prompt\":\"$prompt\",\"width\":${req.width},\"height\":${req.height}}"
+            let resp = AiHttp.post_json(url, hdr, val, body)?
+            check_http_status(resp)?
+            let outputs = Vec.new<MediaOutput>()
+            if extract_json_str(resp.body, "image_url") is .Some(iurl) {
+                outputs.push(MediaOutput { url: move iurl, mime: "image/png", width: req.width, height: req.height, duration_seconds: 0 })
+            }
+            JobSnapshot {
+                job_id: "netwrck-ra1",
+                provider: .Netwrck,
+                status_url: "",
+                phase: .Succeeded,
+                percent: 100,
+                outputs: move outputs,
+                error: .None,
+            }
+        }
+        .VideoGenerate => {
+            let url = "${conn.endpoint}/api/ltx-text-to-video"
+            let body = "{\"prompt\":\"$prompt\",\"response_mode\":\"polling\",\"duration\":${req.duration_seconds}}"
+            let resp = AiHttp.post_json(url, hdr, val, body)?
+            check_http_status(resp)?
+            let jid = extract_json_str(resp.body, "job_id") ?? "netwrck-vid"
+            let status_url = "${conn.endpoint}/api/ltx-text-to-video/status/$jid"
+            JobSnapshot {
+                job_id: move jid,
+                provider: .Netwrck,
+                status_url: move status_url,
+                phase: .Queued,
+                percent: 0,
+                outputs: Vec.new<MediaOutput>(),
+                error: .None,
+            }
+        }
+        .AudioGenerate => {
+            let url = "${conn.endpoint}/api/music-generator"
+            let body = "{\"prompt\":\"$prompt\",\"duration\":${req.duration_seconds}}"
+            let resp = AiHttp.post_json(url, hdr, val, body)?
+            check_http_status(resp)?
+            let jid = extract_json_str(resp.body, "job_id") ?? "netwrck-music"
+            let status_url = "${conn.endpoint}/api/music-generator/status/$jid"
+            JobSnapshot {
+                job_id: move jid,
+                provider: .Netwrck,
+                status_url: move status_url,
+                phase: .Queued,
+                percent: 0,
+                outputs: Vec.new<MediaOutput>(),
+                error: .None,
+            }
+        }
+        _ => {
+            fail AiError { kind: .UnsupportedCapability, message: "Netwrck standalone does not support ${req.capability.as_str()}" }
+        }
+    }
+}
+
+pub fn netwrck_poll(conn: Connection, api_key: str, job_id: str, status_url: str) -> JobSnapshot needs { AiHttp } fails { AiError } {
+    let (hdr, val) = auth_pair(conn, api_key)
+    let resp = AiHttp.get_json(status_url, hdr, val)?
+    check_http_status(resp)?
+    let st = extract_json_str(resp.body, "status") ?? "queued"
+    if st == "completed" || st == "succeeded" {
+        let outputs = Vec.new<MediaOutput>()
+        if extract_json_str(resp.body, "video_url") is .Some(vurl) {
+            outputs.push(MediaOutput { url: move vurl, mime: "video/mp4", width: 0, height: 0, duration_seconds: 0 })
+        } else if extract_json_str(resp.body, "audio_url") is .Some(aurl) {
+            outputs.push(MediaOutput { url: move aurl, mime: "audio/mpeg", width: 0, height: 0, duration_seconds: 0 })
+        } else if extract_json_str(resp.body, "output_path") is .Some(opath) {
+            outputs.push(MediaOutput { url: move opath, mime: "application/octet-stream", width: 0, height: 0, duration_seconds: 0 })
+        }
+        return JobSnapshot {
+            job_id: job_id.clone(),
+            provider: .Netwrck,
+            status_url: status_url.clone(),
+            phase: .Succeeded,
+            percent: 100,
+            outputs: move outputs,
+            error: .None,
+        }
+    }
+    JobSnapshot {
+        job_id: job_id.clone(),
+        provider: .Netwrck,
+        status_url: status_url.clone(),
+        phase: if st == "running" || st == "processing" { .Running } else { .Queued },
+        percent: if st == "running" || st == "processing" { 50 } else { 0 },
+        outputs: Vec.new<MediaOutput>(),
+        error: .None,
+    }
+}
+
+pub fn submit_with_consent(
+    conn: Connection,
+    ledger: ConsentLedger,
+    api_key: str,
+    req: MediaRequest,
+) -> JobSnapshot needs { AiHttp } fails { AiError } {
+    if !conn.enabled {
+        fail AiError { kind: .InvalidRequest, message: "connection ${conn.id} is disabled" }
+    }
+    if conn.locality == .Cloud && !ledger.is_approved(conn.id) {
+        fail AiError { kind: .ConsentRequired, message: "user consent required before sending media to ${conn.label}" }
+    }
+    if conn.auth == .ApiKey && api_key.is_empty() {
+        fail AiError { kind: .Unauthorized, message: "missing API key for ${conn.label}" }
+    }
+    match conn.provider {
+        .OpenPaths => openpaths_submit(conn, api_key, req)?,
+        .ManifoldGen => manifoldgen_submit(conn, api_key, req)?,
+        .Netwrck => netwrck_submit(conn, api_key, req)?,
+    }
+}
+
+pub fn poll_job(
+    conn: Connection,
+    api_key: str,
+    job_id: str,
+    status_url: str,
+) -> JobSnapshot needs { AiHttp } fails { AiError } {
+    match conn.provider {
+        .OpenPaths => openpaths_poll(conn, api_key, job_id)?,
+        .ManifoldGen => manifoldgen_poll(conn, api_key, job_id, status_url)?,
+        .Netwrck => netwrck_poll(conn, api_key, job_id, status_url)?,
+    }
+}
